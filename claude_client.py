@@ -1,4 +1,4 @@
-"""Integrare Claude API pentru chatbot DentPlus."""
+"""Integrare Claude API pentru chatbot DentPlus — cu tool use pentru acțiuni."""
 
 import json
 import logging
@@ -27,6 +27,50 @@ def _get_client() -> anthropic.Anthropic:
         _client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
     return _client
 
+
+# Tools disponibile pentru Claude
+TOOLS = [
+    {
+        "name": "confirma_programare",
+        "description": "Confirmă și înregistrează o programare în sistem. Apelează acest tool DOAR după ce ai colectat toate informațiile de la pacient: serviciu, zi, oră și nume complet. Ziua trebuie să fie exact cum apare în lista de sloturi (ex: 'Luni 23 iunie').",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "zi": {
+                    "type": "string",
+                    "description": "Ziua programării, exact ca în lista de sloturi (ex: 'Miercuri 25 iunie')",
+                },
+                "ora": {
+                    "type": "string",
+                    "description": "Ora programării (ex: '11:00')",
+                },
+                "nume": {
+                    "type": "string",
+                    "description": "Numele complet al pacientului",
+                },
+                "serviciu": {
+                    "type": "string",
+                    "description": "Serviciul dorit (ex: 'Detartraj + periaj profesional')",
+                },
+            },
+            "required": ["zi", "ora", "nume", "serviciu"],
+        },
+    },
+    {
+        "name": "anuleaza_programare",
+        "description": "Anulează o programare existentă. Apelează acest tool când pacientul confirmă că vrea să anuleze.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "nume": {
+                    "type": "string",
+                    "description": "Numele pacientului a cărui programare se anulează",
+                },
+            },
+            "required": ["nume"],
+        },
+    },
+]
 
 SYSTEM_PROMPT_TEMPLATE = """Ești recepționerul virtual al {clinic_name}, un chatbot profesionist pe WhatsApp. Rolul tău este să ajuți pacienții cu informații, programări și urgențe dentare.
 
@@ -62,20 +106,11 @@ Când pacientul vrea o programare, urmează acești pași natural în conversaț
 2. Întreabă ce zi/perioadă preferă
 3. Prezintă sloturile disponibile pentru acea zi
 4. Cere numele complet al pacientului
-5. Confirmă programarea cu un mesaj clar
-
-Când ai toate datele (serviciu, zi, oră, nume), răspunde cu un JSON pe o linie separată la SFÂRȘITUL mesajului tău, în acest format exact:
-```
-PROGRAMARE:{{"zi": "...", "ora": "...", "nume": "...", "serviciu": "..."}}
-```
-Cheia "zi" trebuie să fie exact cum apare în lista de sloturi (ex: "Luni 23 iunie").
-Pune acest JSON DOAR când ai confirmat toate detaliile cu pacientul.
+5. Când ai TOATE datele, folosește tool-ul `confirma_programare` pentru a înregistra programarea
 
 ### Flux anulare:
-Când pacientul vrea să anuleze, cere numele pentru a găsi programarea. Când confirmi anularea, răspunde cu:
-```
-ANULARE:{{"nume": "..."}}
-```
+Când pacientul vrea să anuleze, cere numele pentru a găsi programarea.
+Când confirmi anularea, folosește tool-ul `anuleaza_programare`.
 
 ### Flux urgență:
 Dacă detectezi urgență dentară:
@@ -99,8 +134,82 @@ FALLBACK_MESSAGE = (
 )
 
 
+def _execute_tool(name: str, input_data: dict) -> str:
+    """Execută un tool și returnează rezultatul ca text."""
+    if name == "confirma_programare":
+        success = book_slot(
+            zi=input_data["zi"],
+            ora=input_data["ora"],
+            nume=input_data["nume"],
+            serviciu=input_data["serviciu"],
+        )
+        if success:
+            logger.info(
+                "Programare confirmată: %s — %s, %s la %s",
+                input_data["nume"],
+                input_data["serviciu"],
+                input_data["zi"],
+                input_data["ora"],
+            )
+            return json.dumps({
+                "status": "success",
+                "message": f"Programare confirmată pentru {input_data['nume']}: "
+                           f"{input_data['serviciu']}, {input_data['zi']} la {input_data['ora']}. "
+                           f"Clinica DentPlus, Str. Mihai Eminescu 47.",
+            })
+        else:
+            logger.warning("Slot indisponibil: %s %s", input_data["zi"], input_data["ora"])
+            return json.dumps({
+                "status": "error",
+                "message": f"Slotul {input_data['zi']} la {input_data['ora']} nu mai este disponibil.",
+            })
+
+    elif name == "anuleaza_programare":
+        cancelled = cancel_appointment(input_data["nume"])
+        if cancelled:
+            logger.info("Programare anulată: %s", cancelled)
+            return json.dumps({
+                "status": "success",
+                "message": f"Programarea pentru {input_data['nume']} "
+                           f"({cancelled['serviciu']}, {cancelled['zi']} la {cancelled['ora']}) a fost anulată.",
+            })
+        else:
+            logger.warning("Nu s-a găsit programare pentru: %s", input_data["nume"])
+            return json.dumps({
+                "status": "not_found",
+                "message": f"Nu s-a găsit nicio programare pe numele {input_data['nume']}.",
+            })
+
+    return json.dumps({"status": "error", "message": "Tool necunoscut."})
+
+
+def _extract_text(response) -> str:
+    """Extrage textul din răspunsul Claude."""
+    parts = []
+    for block in response.content:
+        if block.type == "text":
+            parts.append(block.text)
+    return " ".join(parts).strip()
+
+
+def _serialize_content(content) -> list[dict]:
+    """Serializează content blocks pentru API (assistant message)."""
+    serialized = []
+    for block in content:
+        if block.type == "text":
+            serialized.append({"type": "text", "text": block.text})
+        elif block.type == "tool_use":
+            serialized.append({
+                "type": "tool_use",
+                "id": block.id,
+                "name": block.name,
+                "input": block.input,
+            })
+    return serialized
+
+
 def generate_response(phone: str, user_message: str) -> str:
-    """Generează un răspuns pentru mesajul utilizatorului. Procesează acțiuni (programare/anulare)."""
+    """Generează un răspuns pentru mesajul utilizatorului. Procesează tool calls."""
     from datetime import datetime
 
     # Adaugă mesajul utilizatorului la istoricul sesiunii
@@ -123,57 +232,57 @@ def generate_response(phone: str, user_message: str) -> str:
             max_tokens=500,
             system=system,
             messages=history,
+            tools=TOOLS,
         )
-        reply = response.content[0].text.strip()
     except Exception:
         logger.exception("Claude API error for %s", phone)
         return FALLBACK_MESSAGE
 
-    # Procesează acțiuni din răspuns
-    reply = _process_actions(reply, phone)
+    # Dacă Claude vrea să apeleze un tool
+    if response.stop_reason == "tool_use":
+        # Execută tool-urile și colectează rezultatele
+        tool_results = []
+        for block in response.content:
+            if block.type == "tool_use":
+                result = _execute_tool(block.name, block.input)
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result,
+                })
 
-    # Adaugă răspunsul la istoricul sesiunii
+        # Construiește mesajele pentru al doilea apel
+        # (nu le salvăm în sesiune — doar textul final contează)
+        messages_with_tools = list(history)
+        messages_with_tools.append({
+            "role": "assistant",
+            "content": _serialize_content(response.content),
+        })
+        messages_with_tools.append({
+            "role": "user",
+            "content": tool_results,
+        })
+
+        try:
+            followup = _get_client().messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=500,
+                system=system,
+                messages=messages_with_tools,
+                tools=TOOLS,
+            )
+            reply = _extract_text(followup)
+        except Exception:
+            logger.exception("Claude followup error for %s", phone)
+            # Fallback: folosim textul din primul răspuns dacă există
+            reply = _extract_text(response) or FALLBACK_MESSAGE
+    else:
+        reply = _extract_text(response)
+
+    if not reply:
+        reply = FALLBACK_MESSAGE
+
+    # Salvăm DOAR textul final în istoricul conversației
     add_message(phone, "assistant", reply)
 
     return reply
-
-
-def _process_actions(reply: str, phone: str) -> str:
-    """Detectează și procesează PROGRAMARE/ANULARE din răspunsul Claude."""
-    clean_reply = reply
-
-    # Procesare programare
-    if "PROGRAMARE:" in reply:
-        try:
-            json_str = reply.split("PROGRAMARE:")[1].strip().split("\n")[0]
-            data = json.loads(json_str)
-            success = book_slot(
-                zi=data["zi"],
-                ora=data["ora"],
-                nume=data["nume"],
-                serviciu=data["serviciu"],
-            )
-            if not success:
-                logger.warning("Slot unavailable: %s %s", data["zi"], data["ora"])
-            # Scoate tag-ul JSON din mesajul trimis pacientului
-            clean_reply = reply.split("PROGRAMARE:")[0].strip()
-        except (json.JSONDecodeError, KeyError, IndexError):
-            logger.exception("Failed to parse PROGRAMARE action")
-            clean_reply = reply.split("PROGRAMARE:")[0].strip()
-
-    # Procesare anulare
-    if "ANULARE:" in reply:
-        try:
-            json_str = reply.split("ANULARE:")[1].strip().split("\n")[0]
-            data = json.loads(json_str)
-            cancelled = cancel_appointment(data["nume"])
-            if cancelled:
-                logger.info("Programare anulată: %s", cancelled)
-            else:
-                logger.warning("Nu s-a găsit programare pentru: %s", data["nume"])
-            clean_reply = reply.split("ANULARE:")[0].strip()
-        except (json.JSONDecodeError, KeyError, IndexError):
-            logger.exception("Failed to parse ANULARE action")
-            clean_reply = reply.split("ANULARE:")[0].strip()
-
-    return clean_reply
